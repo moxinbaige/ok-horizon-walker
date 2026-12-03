@@ -16,6 +16,12 @@ class RecoverableStageError(RoutineError):
     """A known non-consuming navigation or target-recognition failure."""
 
 
+class InventoryFullError(RecoverableStageError):
+    """A verified inventory-full notice interrupted a battle operation."""
+
+    reconcile = None
+
+
 RECOVERABLE_STAGES = {"sign_in", "resources", "shop", "wishes", "raids", "recovery", "mail", "event",
                       "event_sign_in", "event_sweeps", "event_rewards"}
 
@@ -48,7 +54,8 @@ def record_error(task, stage, error):
 
 
 def pending_consumption(task):
-    if any(a.get("dispatched") and not a.get("confirmed") and not a.get("undispatched")
+    if any(a.get("dispatched") and not a.get("confirmed")
+           and not a.get("undispatched") and not a.get("reconciled")
            for a in getattr(task, "action_audit", [])):
         return True
     paths = (getattr(task, "journal_path", ROOT / "configs/purchase_journal.json"),
@@ -69,6 +76,10 @@ def recover_step(task, stage, error):
         if entry["screenshot"] is None:
             entry["recovery_error"] = "没有可保存的故障画面"
             return False
+        if isinstance(error, InventoryFullError):
+            task.dismiss_inventory_full()
+            if error.reconcile is not None:
+                error.reconcile()
         if pending_consumption(task):
             entry["recovery_error"] = "存在未核实的消耗或领取结果"
             return False

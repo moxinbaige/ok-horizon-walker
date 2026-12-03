@@ -14,7 +14,7 @@ from src.shop import NewShopMixin
 from src.interaction import UndispatchedClick
 from src.settings import DEFAULTS, DESCRIPTIONS, RAID_TARGETS, TYPES, DailyConfig, task_option
 from src.runtime import record_run
-from src.stage_recovery import RoutineError, RecoverableStageError, recover_step
+from src.stage_recovery import InventoryFullError, RoutineError, RecoverableStageError, recover_step
 
 from src.vision import (ROOT, Templates, compact, normalize, parse_attempts,
                         parse_score, select_coin_wishes, valid_contract, is_sign_in_claim,
@@ -66,6 +66,8 @@ class HorizonTask(BaseTask):
         return self.image
 
     def check_inventory_full(self):
+        if getattr(self, "_closing_inventory_full", False):
+            return
         # A small fixed notification crop avoids full OCR on every combat frame.
         known = self.templates.find(self.image, "inventory_full") is not None
         if known or getattr(self, "_words", None) is not None:
@@ -74,7 +76,32 @@ class HorizonTask(BaseTask):
                 if pending is not None and pending.get("pending"):
                     pending["pending"]["blocked"] = True
                     self.event_journal(pending)
+                if getattr(self, "stage", None) in ("wishes", "raids", "recovery", "event_sweeps") \
+                        and self.is_inventory_full_notice():
+                    error = InventoryFullError("背包已满，当前战斗或扫荡操作失败")
+                    error.evidence = self.save_evidence("inventory-full")
+                    raise error
                 self.fail("背包已满：请手动腾出空间后重新运行；不会自动扩展或分解物品")
+
+    def inventory_full_message(self):
+        message = self.text((650, 420, 1270, 560))
+        return all(word in message for word in ("物品已满", "扩展", "分解"))
+
+    def is_inventory_full_notice(self):
+        return self.inventory_full_message() and self.text((800, 250, 1120, 355)).lstrip("▲△⚠") == "通知"
+
+    def dismiss_inventory_full(self):
+        self._closing_inventory_full = True
+        try:
+            self.observe()
+            if not self.is_inventory_full_notice():
+                self.fail("未能重新确认背包已满弹窗")
+            self.click_text("^确认$", (650, 675, 1270, 765))
+            self.wait(lambda: not self.inventory_full_message()
+                      and self.templates.find(self.image, "inventory_full") is None,
+                      "关闭背包已满提示", seconds=12)
+        finally:
+            self._closing_inventory_full = False
 
     def ocr(self, *args, **kwargs):
         started = time.perf_counter()
@@ -103,17 +130,23 @@ class HorizonTask(BaseTask):
         self.sleep(0.65 if self.option("运行速度") == "保守" else 0.12)
         self.measure("click_settle", started)
 
-    def click_text(self, expression, rect=None):
+    def click_text(self, expression, rect=None, *, audit=None):
         pattern = re.compile(expression)
         candidates = [b for b in self.words if pattern.search(compact(b.name))]
         if rect:
             x1, y1, x2, y2 = rect
             candidates = [b for b in candidates if x1 <= b.x+b.width/2 <= x2
                           and y1 <= b.y+b.height/2 <= y2]
+        if audit is not None:
+            audit["button_candidates"] = len(candidates)
         if len(candidates) != 1:
             self.fail(f"按钮识别不唯一：{expression}（{len(candidates)} 个）", recoverable=True)
         b = candidates[0]
-        self.tap(b.x+b.width/2, b.y+b.height/2)
+        x, y = b.x+b.width/2, b.y+b.height/2
+        if audit is not None:
+            audit["target_1920x1080"] = [x, y]
+            audit["outcome"] = "sending_click"
+        self.tap(x, y)
 
     def wait(self, predicate, description, seconds=35, stable_seconds=0.8,
              raise_on_timeout=True, recoverable=False):
@@ -177,7 +210,8 @@ class HorizonTask(BaseTask):
             self.fail(description+f"：{limit}次均因鼠标位置校验未通过而未发出点击", recoverable=True)
         self.fail(description+f"：{limit}次尝试均未确认成功", recoverable=True)
 
-    def verified_action(self, action, source, destination, description, seconds=35):
+    def verified_action(self, action, source, destination, description, seconds=35, *,
+                        inventory_blockable=False):
         """Retry only definitely undispatched input; never repeat a sent consuming click."""
         if not hasattr(self, "action_audit"):
             self.action_audit = []
@@ -202,7 +236,13 @@ class HorizonTask(BaseTask):
                 # downgrade an exception from inside it to a skippable failure.
                 raise RoutineError(description+"：操作执行中异常，结果未核实") from error
             event["dispatched"] = True
-            if self.wait(destination, description, seconds=seconds, raise_on_timeout=False):
+            try:
+                received = self.wait(destination, description, seconds=seconds, raise_on_timeout=False)
+            except InventoryFullError:
+                if inventory_blockable:
+                    event.update(outcome="inventory_full", reconciled=True)
+                raise
+            if received:
                 event["confirmed"] = True
                 event["seconds"] = round(time.perf_counter()-started, 3)
                 return
@@ -386,7 +426,8 @@ class HorizonTask(BaseTask):
                 self.menu_transition(lambda: self.click_text("^返回$", (850, 900, 1250, 1080)),
                                      lambda: self.has("出击", "返回") and not self.has("是否使用扫荡功能"),
                                      lambda: not self.has("出击") and
-                                     (self.has("查看全部") or self.has("危险区域")), "退出出击详情")
+                                     (self.has("查看全部") or self.has("危险区域")
+                                      or self.is_recovery_map()), "退出出击详情")
                 continue
             if self.has("点击屏幕继续") and self.has("道具"):
                 self.dismiss_reward()
@@ -712,33 +753,74 @@ class DailyTask(EventMixin, NewShopMixin, RecoveryMixin, HorizonTask):
                 self.fail("无法确认累计资源数量")
             return int(count[1]) == 0
 
+        def receipt_visible():
+            text = self.text()
+            event["receipt_frames_checked"] += 1
+            for marker in receipt_markers:
+                if marker in text:
+                    receipt_markers[marker] += 1
+            return "GetItem" in text or "点击屏幕继续" in text
+
+        def finish(message):
+            # A confirmed receipt or empty panel resolves this harvest as a whole.
+            for earlier in attempts[:-1]:
+                if earlier["dispatched"] and not earlier["confirmed"]:
+                    earlier["reconciled"] = True
+            self.info[kind] = message
+
+        if not hasattr(self, "action_audit"):
+            self.action_audit = []
+        attempts = []
         for attempt in range(1, 4):
+            event = {"description": "收回贡品" if kind == "tribute" else "收集累计资源",
+                     "attempt": attempt, "at": datetime.now().isoformat(),
+                     "dispatched": False, "confirmed": False}
+            self.action_audit.append(event)
+            attempts.append(event)
             self.observe()
             if not on_panel():
+                event["outcome"] = "source_panel_unrecognized"
                 self.fail("免费资源面板已变化，停止重试")
+            event["outcome"] = "checking_source_quantity"
             if empty():
-                self.info[kind] = "已确认无剩余资源"
+                event["outcome"] = "already_empty"
+                finish("已确认无剩余资源")
                 return
-            self.save_evidence(kind+"-pending")
+            event["before_screenshot"] = self.save_evidence(f"{kind}-attempt-{attempt}-before")
+            event["outcome"] = "locating_button"
             try:
                 if kind == "tribute":
-                    self.click_text("^收回贡品$", (950, 800, 1550, 950))
+                    self.click_text("^收回贡品$", (950, 800, 1550, 950), audit=event)
                 else:
-                    self.click_text("回收收集资源|收集资源", (950, 850, 1500, 1010))
-            except UndispatchedClick:
+                    self.click_text("回收收集资源|收集资源", (950, 850, 1500, 1010), audit=event)
+            except UndispatchedClick as error:
+                event.update(undispatched=True, outcome="click_blocked", reason=str(error))
                 self.sleep(0.5)
                 continue
-            if self.wait(lambda: self.has("GetItem") or self.has("点击屏幕继续"),
-                         "免费资源收取回执", seconds=7, raise_on_timeout=False):
+            event.update(dispatched=True, outcome="waiting_for_receipt", receipt_frames_checked=0)
+            receipt_markers = event["receipt_marker_frames"] = {"GetItem": 0, "点击屏幕继续": 0}
+            started = time.perf_counter()
+            received = self.wait(receipt_visible, "免费资源收取回执", seconds=7,
+                                 raise_on_timeout=False)
+            event["receipt_wait_seconds"] = round(time.perf_counter() - started, 3)
+            if received:
+                event.update(confirmed=True, outcome="receipt_confirmed")
+                event["after_screenshot"] = self.save_evidence(f"{kind}-attempt-{attempt}-receipt")
                 self.dismiss_reward()
-                self.info[kind] = "已确认奖励回执"
+                finish("已确认奖励回执")
                 return
+            event["outcome"] = "receipt_timeout"
             self.observe()
+            event["after_screenshot"] = self.save_evidence(f"{kind}-attempt-{attempt}-after-timeout")
             if not on_panel():
+                event["outcome"] = "post_click_panel_unrecognized"
                 self.fail("收取结果不确定且页面已变化，停止重试")
+            event["outcome"] = "checking_post_click_quantity"
             if empty():
-                self.info[kind] = "已确认收取后清空"
+                event.update(confirmed=True, outcome="panel_empty")
+                finish("已确认收取后清空")
                 return
+            event["outcome"] = "resources_still_available"
             self.log_info(f"{kind} 仍有可领资源，第{attempt}次未确认点击生效")
         self.fail("免费资源收取三次未确认成功")
 
@@ -853,7 +935,7 @@ class DailyTask(EventMixin, NewShopMixin, RecoveryMixin, HorizonTask):
                                  lambda: self.has("出击", "委托奖励", "光辉币") and
                                  self.templates.find(self.image, "coin_detail") is not None,
                                  lambda: self.templates.find(self.image, "battle_pause") is not None,
-                                 "愿望进入战斗", seconds=100)
+                                 "愿望进入战斗", seconds=100, inventory_blockable=True)
             self.battle()
             self.wait(lambda: self.has("查看全部", "愿望"), "返回愿望地图", 80)
             if self.attempts() != before-1:
@@ -1032,7 +1114,7 @@ class DailyTask(EventMixin, NewShopMixin, RecoveryMixin, HorizonTask):
                                  lambda: self.is_raid_detail(target) and self.raid_level_confirmed() and
                                  self.attempts_detail() == before,
                                  lambda: self.templates.find(self.image, "battle_pause") is not None,
-                                 f"{target}进入战斗", seconds=100)
+                                 f"{target}进入战斗", seconds=100, inventory_blockable=True)
             self.battle()
             self.wait(self.is_raid_list, "返回讨伐列表", 80)
             self.raid_detail(target)
@@ -1070,7 +1152,8 @@ class DailyTask(EventMixin, NewShopMixin, RecoveryMixin, HorizonTask):
                 self.fail("扫荡弹窗未确认扣除一张讨伐请求书，取消本次扫荡", recoverable=True)
             self.verified_action(lambda: self.click_text("^确认$", (1250, 735, 1490, 835)),
                                  lambda: self.raid_sweep_cost_matches(expected),
-                                 lambda: self.is_sweep_result(target), f"{target}扫荡结算")
+                                 lambda: self.is_sweep_result(target), f"{target}扫荡结算",
+                                 inventory_blockable=True)
             self.finish_sweep_result(target)
             if self.attempts_detail() != expected-1:
                 self.fail("扫荡后剩余次数未减少，停止重复扫荡")

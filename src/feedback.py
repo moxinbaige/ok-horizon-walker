@@ -7,6 +7,9 @@ import re
 from zipfile import ZIP_DEFLATED, ZipFile
 
 
+ACTION_SCREENSHOTS = ("before_screenshot", "after_screenshot")
+
+
 def has_failures(report):
     return bool(report.get("stage_errors"))
 
@@ -24,12 +27,13 @@ def screenshots(report, root):
     folder = (root / "screenshots").resolve()
     found = []
     for error in report.get("stage_errors", []):
-        for key in ("screenshot", "recovery_screenshot"):
-            value = error.get(key)
+        references = [error.get(key) for key in ("screenshot", "recovery_screenshot")]
+        references.extend(action.get(key) for action in error.get("actions", [])
+                          for key in ACTION_SCREENSHOTS)
+        for value in references:
             if not value:
                 continue
-            path = Path(value)
-            path = (path if path.is_absolute() else root / path).resolve()
+            path = (root / value).resolve()
             if (path.is_relative_to(folder) and path.is_file()
                     and path.suffix.lower() in {".png", ".jpg", ".jpeg"} and path not in found):
                 found.append(path)
@@ -59,13 +63,33 @@ def export_bundle(report, selected, root, version, destination):
     # Settings and arbitrary framework info are deliberately not copied.
     fields = ("started_at", "status", "success", "error", "daily_rewards_complete",
               "elapsed_seconds", "stages", "stage_errors", "actions", "navigation", "components")
-    clean = sanitize({key: report[key] for key in fields if key in report}, root)
+    names = {path: f"screenshots/{index:02d}{path.suffix.lower()}"
+             for index, path in enumerate(dict.fromkeys(selected), 1)}
+
+    def export_actions(actions):
+        exported = []
+        for action in actions:
+            entry = dict(action)
+            for key in ACTION_SCREENSHOTS:
+                value = entry.pop(key, None)
+                if value and (path := (root / value).resolve()) in names:
+                    entry[key] = names[path]
+            exported.append(entry)
+        return exported
+
+    clean = {key: report[key] for key in fields if key in report}
+    if "actions" in clean:
+        clean["actions"] = export_actions(clean["actions"])
+    if "stage_errors" in clean:
+        clean["stage_errors"] = [dict(failure) for failure in clean["stage_errors"]]
+        for failure in clean["stage_errors"]:
+            failure.pop("screenshot", None)
+            failure.pop("recovery_screenshot", None)
+            if "actions" in failure:
+                failure["actions"] = export_actions(failure["actions"])
+    clean = sanitize(clean, root)
     clean["application_version"] = version
     clean["exported_at"] = datetime.now().isoformat()
-    # References to omitted screenshots must not imply that they were included.
-    for failure in clean.get("stage_errors", []):
-        failure.pop("screenshot", None)
-        failure.pop("recovery_screenshot", None)
     buffer = BytesIO()
     with ZipFile(buffer, "w", ZIP_DEFLATED) as archive:
         archive.writestr("run.json", json.dumps(clean, ensure_ascii=False, indent=2))
@@ -76,8 +100,7 @@ def export_bundle(report, selected, root, version, destination):
         lines.extend(f"{error.get('stage', '')}: {error.get('error', '')}"
                      for error in report.get("stage_errors", []))
         lines.append(f"已选截图：{len(selected)} 张")
-        for index, path in enumerate(dict.fromkeys(selected), 1):
-            name = f"screenshots/{index:02d}{path.suffix.lower()}"
+        for path, name in names.items():
             archive.writestr(name, path.read_bytes())
             lines.append(name)
         archive.writestr("summary.txt", sanitize("\n".join(lines), root))

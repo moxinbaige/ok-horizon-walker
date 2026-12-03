@@ -8,6 +8,7 @@ import numpy as np
 
 from src.event_profiles import EVENT_PROFILES, TRICK_OR_TWIN
 from src.interaction import UndispatchedClick
+from src.stage_recovery import InventoryFullError
 from src.vision import ROOT, compact, parse_score
 
 
@@ -292,16 +293,25 @@ class EventMixin:
                     saved["pending"] = None
                     self.event_journal(saved)
                     raise
+            def reconcile_inventory_block():
+                self.wait(lambda: self.is_event_detail(node), "确认背包已满后的活动关卡", seconds=15)
+                self.reconcile_event_sweep(saved, node, self.event_battery())
+
             self._event_pending = saved
             try:
                 self.verified_action(confirm, lambda: self.event_confirmation(before),
-                                     lambda: self.is_event_result(node), "活动扫荡回执", seconds=60)
+                                     lambda: self.is_event_result(node), "活动扫荡回执", seconds=60,
+                                     inventory_blockable=True)
                 self.save_evidence("event-sweep-clear")
                 self.finish_event_result(node)
                 remaining = self.event_battery()
                 if remaining != before-1:
                     self.fail("活动扫荡后导航电池未按预期减少1，停止重复消耗")
                 self.reconcile_event_sweep(saved, node, remaining)
+            except InventoryFullError as error:
+                if saved.get("pending"):
+                    error.reconcile = reconcile_inventory_block
+                raise
             finally:
                 self._event_pending = None
         self.info["活动扫荡"] = f"本游戏日已确认{saved['completed']}次，剩余导航电池{self.event_battery()}"
