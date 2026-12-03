@@ -74,7 +74,7 @@ class RecoveryMixin:
         self.verified_action(lambda: self.click_text("^出击$", (1350, 940, 1750, 1080)),
                              lambda: self.has("复原作战", region, "出击", "预计遭遇"),
                              lambda: self.templates.find(self.image, "battle_pause") is not None,
-                             "复原进入战斗", seconds=100)
+                             "复原进入战斗", seconds=100, inventory_blockable=True)
         self.battle(recovery=True)
         self.wait(lambda: self.is_recovery_map() and self.region_state(region) == "assign",
                   "复原胜利后可重新任命", 80)
