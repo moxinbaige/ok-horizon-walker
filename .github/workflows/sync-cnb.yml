@@ -1,0 +1,73 @@
+name: Sync main to CNB
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: horizon-cnb-main
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'moxinbaige/ok-horizon-walker' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Merge GitHub main into CNB main
+        shell: bash
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_HORIZON_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$CNB_TOKEN" ]]; then
+            echo "::error::Set CNB_HORIZON_TOKEN in Actions repository secrets and rerun."
+            exit 1
+          fi
+          export GIT_TERMINAL_PROMPT=0
+          dest=https://cnb.cool/moxinbaige/ok-horizon-walker
+          src=https://github.com/moxinbaige/ok-horizon-walker.git
+          git init -q --bare "$RUNNER_TEMP/horizon.git"
+          cd "$RUNNER_TEMP/horizon.git"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          cnb_git() {
+            git -c credential.helper= -c 'credential.helper=!f() { if [ "$1" = get ]; then printf "username=cnb\npassword=%s\n" "$CNB_TOKEN"; fi; }; f' -c http.followRedirects=false "$@"
+          }
+          # Fetch the current tip even if queued runs start out of order.
+          git fetch --no-tags "$src" refs/heads/main:refs/heads/source
+          cnb_git fetch --no-tags "$dest" refs/heads/main:refs/heads/target
+          gh=$(git rev-parse source)
+          cn=$(git rev-parse target)
+          if git merge-base --is-ancestor "$gh" "$cn"; then
+            echo "Already synced: $gh"
+            exit 0
+          fi
+          if [[ "$cn" == 78ff31cf5ebea15aad2350b41bf71df164a2a83c ]]; then
+            # Reviewed v1.1.0 snapshots have separate roots. Keep CNB sponsor content.
+            base=819409f3688d8cd1b5e5821da5563d4261bf5352
+          else
+            base=$(git merge-base "$cn" "$gh") || { echo "::error::Unknown CNB history"; exit 1; }
+            if [[ "$(git show -s --format=%P "$cn")" != *" $base" ]] || [[ "$(git show -s --format=%s "$cn")" != "Sync GitHub main $base" ]]; then
+              echo "::error::CNB main changed independently. Review before merging."
+              exit 1
+            fi
+          fi
+          git merge-base --is-ancestor "$base" "$gh"
+          tree=$(git merge-tree --write-tree --merge-base="$base" "$cn" "$gh") || {
+            echo "::error::Merge conflict. CNB was not modified."
+            printf '%s\n' "$tree"
+            exit 1
+          }
+          git diff --exit-code "$gh" "$tree" -- . ':(exclude)README.md' ':(exclude)SPONSOR.md' ':(exclude)docs/wechat_sponsor.jpg' >/dev/null
+          git cat-file -e "$tree:SPONSOR.md"
+          git cat-file -e "$tree:docs/wechat_sponsor.jpg"
+          next=$(git commit-tree "$tree" -p "$cn" -p "$gh" -m "Sync GitHub main $gh")
+          cnb_git push "$dest" "$next:refs/heads/main"
+          actual=$(cnb_git ls-remote "$dest" refs/heads/main | cut -f1)
+          [[ "$actual" == "$next" ]]
+          echo "Verified GitHub $gh -> CNB $next" >> "$GITHUB_STEP_SUMMARY"
