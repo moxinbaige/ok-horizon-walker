@@ -59,7 +59,7 @@ def build():
     pth = runtime / f"python{sys.version_info.major}{sys.version_info.minor}._pth"
     pth.write_text(".\n..\nLib\nDLLs\nLib/site-packages\nimport site\n", encoding="utf-8")
     (destination / "OPEN_ME.txt").write_text(
-        "双击 HorizonDaily.exe，确认管理员弹窗。\n请保留整个文件夹；无需安装Python。\n"
+        "请先完整解压到全英文路径，双击 HorizonDaily.exe，确认管理员弹窗。\n请保留整个文件夹；无需安装Python。\n"
         "在任务页展开每日任务可配置开关。F9停止；游戏不要最小化。\n", encoding="utf-8")
     (destination / "docs/build-manifest.json").write_text(
         json.dumps({"runtime_assets": runtime_assets}, indent=2), encoding="utf-8")

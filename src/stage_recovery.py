@@ -8,6 +8,17 @@ from ok.task.exceptions import TaskDisabledException
 from src.vision import ROOT
 
 
+def stage_label(stage):
+    return {
+        "startup": "启动检查", "tribute": "贡品", "resource": "累计资源",
+        "resources": "贡品与累计资源", "sign_in": "签到", "shop": "商店",
+        "wishes": "金币愿望", "raids": "讨伐", "post_raids": "讨伐后任务",
+        "recovery": "复原作战", "mail": "邮件", "daily_rewards": "每日奖励",
+        "event": "活动", "event_sign_in": "活动签到", "event_sweeps": "活动扫荡",
+        "event_rewards": "活动奖励",
+    }.get(stage, stage)
+
+
 class RoutineError(RuntimeError):
     pass
 
@@ -48,7 +59,7 @@ def record_error(task, stage, error):
              "record": "stage-error-"+datetime.now().strftime("%Y%m%d-%H%M%S-%f-")+stage+".json"}
     task.stage_errors.append(entry)
     task._last_stage_exception = error
-    task.info["失败步骤"] = [e["stage"] for e in task.stage_errors]
+    task.info["失败步骤"] = [stage_label(e["stage"]) for e in task.stage_errors]
     persist_error(task, entry)  # Evidence must exist before any recovery input.
     return entry
 
@@ -96,7 +107,7 @@ def recover_step(task, stage, error):
         entry["recovery_screenshot"] = str(task.save_evidence("stage-"+stage+"-recovered-home"))
         entry["home_confirmed"] = True
         entry["disposition"] = "skipped_error"
-        task.info["故障恢复"] = stage+"失败，已确认首页并继续后续任务"
+        task.info["故障恢复"] = stage_label(stage)+"失败，已确认首页并继续后续任务"
         return True
     except TaskDisabledException:
         entry["recovery_error"] = "用户停止运行"

@@ -4,6 +4,7 @@ import time
 import win32api
 import win32con
 import win32gui
+from src.mouse_idle import busy
 from ok import PostMessageInteraction
 
 
@@ -25,6 +26,7 @@ class HorizonInteraction(PostMessageInteraction):
             raise RuntimeError("游戏已关闭或最小化，请恢复游戏窗口")
         if x < 0 or y < 0:
             raise ValueError("Explicit click coordinates are required")
+        guard = getattr(self, "_idle_guard", None)
         saved = win32api.GetCursorPos()
         before = win32gui.GetForegroundWindow() != hwnd
         sent = False
@@ -39,9 +41,22 @@ class HorizonInteraction(PostMessageInteraction):
             if move:
                 abs_x, abs_y = self.capture.get_abs_cords(x, y)
                 expected_cursor = (int(abs_x), int(abs_y))
-                win32api.SetCursorPos((int(abs_x), int(abs_y)))
+                if guard:
+                    window_rect = win32gui.GetWindowRect(hwnd)
+                    mouse, delay = guard
+                    position, quiet = mouse.sample()
+                    if position != saved or quiet < delay or busy():
+                        raise UndispatchedClick("鼠标正在使用，未发送点击")
+                    down_time = max(down_time, .06)
+                win32api.SetCursorPos(expected_cursor)
+                if guard:
+                    self.post(win32con.WM_MOUSEMOVE, 0, pos, hwnd=hwnd)
                 time.sleep(0.035)
             cursor_at_down = win32api.GetCursorPos()
+            if guard and (busy() or cursor_at_down != expected_cursor or
+                          win32gui.GetWindowRect(hwnd) != window_rect):
+                displaced = True
+                raise UndispatchedClick(f"鼠标或窗口移动，目标 {expected_cursor}，实际 {cursor_at_down}，未发送点击")
             if expected_cursor is not None and any(
                     abs(actual-expected) > 2 for actual, expected in zip(cursor_at_down, expected_cursor)):
                 displaced = True
@@ -55,7 +70,8 @@ class HorizonInteraction(PostMessageInteraction):
                 sent = True
             time.sleep(0.035)
         finally:
-            if move_back and not displaced:
+            if move_back and not displaced and expected_cursor is not None and not busy() and \
+                    cursor_at_up == expected_cursor == win32api.GetCursorPos():
                 win32api.SetCursorPos(saved)
             self.audit.append({"x": x, "y": y, "background_before": before,
                                "background_after": win32gui.GetForegroundWindow() != hwnd,

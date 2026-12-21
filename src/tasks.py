@@ -11,10 +11,11 @@ from src.recovery import RecoveryMixin
 from src.event import EventMixin
 from src.event_profiles import EVENT_PROFILES
 from src.shop import NewShopMixin
+from src.mouse_idle import MouseIdle
 from src.interaction import UndispatchedClick
 from src.settings import DEFAULTS, DESCRIPTIONS, RAID_TARGETS, TYPES, DailyConfig, task_option
 from src.runtime import record_run
-from src.stage_recovery import InventoryFullError, RoutineError, RecoverableStageError, recover_step
+from src.stage_recovery import InventoryFullError, RoutineError, RecoverableStageError, recover_step, stage_label
 
 from src.vision import (ROOT, Templates, compact, normalize, parse_attempts,
                         parse_score, select_coin_wishes, valid_contract, is_sign_in_claim,
@@ -121,10 +122,10 @@ class HorizonTask(BaseTask):
         text = self.text()
         return all(word in text for word in words)
 
-    def tap(self, x, y):
+    def tap(self, x, y, *, down_time=0.01):
         height, width = self.frame.shape[:2]
         started = time.perf_counter()
-        self.click(int(x*width/1920), int(y*height/1080), move_back=True, down_time=0.01)
+        self.click(int(x*width/1920), int(y*height/1080), move_back=True, down_time=down_time)
         self.measure("input", started)
         started = time.perf_counter()
         self.sleep(0.65 if self.option("运行速度") == "保守" else 0.12)
@@ -170,7 +171,37 @@ class HorizonTask(BaseTask):
             self.fail("等待超时：" + description, recoverable=recoverable)
         return False
 
-    def menu_transition(self, action, source, destination, description):
+    def idle_menu_action(self, action, source, destination, event):
+        delay = (.5, .8, 1.2)[event["attempt"]-1]
+        event["min_idle_ms"] = round(1000*delay)
+        interaction = self.executor.interaction
+        start = time.monotonic()
+        with MouseIdle() as mouse:
+            while time.monotonic()-start < 60:
+                if mouse.sample()[1] < .12:
+                    self.sleep(.03)
+                    continue
+                self.observe()
+                if destination():
+                    event["arrived_before_click"] = True
+                    return
+                if not source():
+                    self.fail("等待鼠标空闲时页面发生变化，停止点击", recoverable=True)
+                quiet = mouse.sample()[1]
+                if quiet < delay:
+                    self.sleep(.03)
+                    continue
+                event["idle_ms"] = round(quiet*1000)
+                event["wait_ms"] = round((time.monotonic()-start)*1000)
+                interaction._idle_guard = (mouse, delay)
+                try:
+                    action()
+                finally:
+                    interaction._idle_guard = None
+                return
+        self.fail("等待鼠标空闲超时，未发出点击", recoverable=True)
+
+    def menu_transition(self, action, source, destination, description, *, idle=False):
         """Only for reversible menus; never purchases, claims or combat."""
         limit = max(1, min(3, int(self.option("安全导航重试次数"))))
         stable = 1.0 if self.option("运行速度") == "保守" else 0.35
@@ -184,7 +215,10 @@ class HorizonTask(BaseTask):
                      "at": datetime.now().isoformat(), "confirmed": False}
             self.navigation_audit.append(event)
             try:
-                action()  # Re-identify the target on the fresh, stable source image.
+                if idle:
+                    self.idle_menu_action(action, source, destination, event)
+                else:
+                    action()
             except UndispatchedClick as error:
                 event["undispatched"] = True
                 event["reason"] = str(error)
@@ -251,8 +285,8 @@ class HorizonTask(BaseTask):
 
     def run_stage(self, stage, action):
         self.stage = stage
-        self.info["当前步骤"] = stage
-        self.log_info("开始步骤："+stage)
+        self.info["当前步骤"] = stage_label(stage)
+        self.log_info("开始步骤："+stage_label(stage))
         started = time.perf_counter()
         status = "completed"
         try:
@@ -294,7 +328,7 @@ class HorizonTask(BaseTask):
             and not self.is_home()
         self.menu_transition(click_home, source,
                              lambda: self.is_home() or self.popup_kind() is not None,
-                             "返回主界面")
+                             "返回主界面", idle=action is None)
         if self.popup_kind() is not None:
             self.home()
 
@@ -479,7 +513,7 @@ class HorizonTask(BaseTask):
                 if icon is None:
                     self.fail("未识别到检查清单图标")
                 self.tap(icon.x, icon.y)
-            self.menu_transition(click_checklist, self.is_home, self.is_checklist, "打开检查清单")
+            self.menu_transition(click_checklist, self.is_home, self.is_checklist, "打开检查清单", idle=True)
         if not self.is_daily():
             self.checklist_tab("日程表", self.is_daily)
 
@@ -659,7 +693,7 @@ class DailyTask(EventMixin, NewShopMixin, RecoveryMixin, HorizonTask):
                        "shop": self.option("免费金币"),
                        "wishes": self.option("金币愿望"), "raids": self.option("讨伐")}
             if not enabled.get(stage, True):
-                self.info[stage] = "已按设置跳过"
+                self.info[stage_label(stage)] = "已按设置跳过"
                 continue
             self.save_evidence(stage+"-start")
             self.run_stage(stage, action)
@@ -766,7 +800,7 @@ class DailyTask(EventMixin, NewShopMixin, RecoveryMixin, HorizonTask):
             for earlier in attempts[:-1]:
                 if earlier["dispatched"] and not earlier["confirmed"]:
                     earlier["reconciled"] = True
-            self.info[kind] = message
+            self.info[stage_label(kind)] = message
 
         if not hasattr(self, "action_audit"):
             self.action_audit = []
