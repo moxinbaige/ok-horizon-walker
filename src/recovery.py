@@ -92,7 +92,7 @@ class RecoveryMixin:
             if not source() or button is None:
                 self.fail("复原胜利退出页已变化，停止点击")
             self.tap(button.x, button.y, down_time=0.08)
-        self.menu_transition(click_exit, source, self.is_recovery_map, "退出复原胜利结算", idle=True)
+        self.menu_transition(click_exit, source, self.is_recovery_map, "退出复原胜利结算")
 
     def assign_recovery_squad(self, region):
         self.menu_transition(lambda: self.click_text("^任命$", self.region_rect(region)),

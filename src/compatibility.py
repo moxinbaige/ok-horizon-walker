@@ -1,37 +1,13 @@
-"""Non-consuming comparison against the two upstream input implementations.
-
-No SendInput, SetForegroundWindow, injection, or foreground fallback is used.
-The only UI actions are opening the checklist and returning via its home icon.
-"""
+"""Check the guarded input backend without spending resources."""
 import ctypes
 from datetime import datetime
 import json
 import time
 
-import win32api
-import win32con
 import win32gui
-from ok import GenshinInteraction
+
 
 from src.vision import ROOT
-
-
-def nte_reference_click(interaction, x, y):
-    """Reproduce NTEInteraction.click's message order and restoration delay."""
-    saved = win32api.GetCursorPos()
-    try:
-        interaction.try_activate()
-        abs_x, abs_y = interaction.capture.get_abs_cords(x, y)
-        win32api.SetCursorPos((int(abs_x), int(abs_y)))
-        time.sleep(0.035)
-        pos = win32api.MAKELONG(x, y)
-        win32gui.PostMessage(interaction.hwnd_window.hwnd, win32con.WM_LBUTTONDOWN,
-                             win32con.MK_LBUTTON, pos)
-        time.sleep(0.01)
-        win32gui.PostMessage(interaction.hwnd_window.hwnd, win32con.WM_LBUTTONUP, 0, pos)
-        time.sleep(0.035)
-    finally:
-        win32api.SetCursorPos(saved)
 
 
 def compare_backends(task):
@@ -58,16 +34,15 @@ def compare_backends(task):
         result["status"] = "minimized"
         save()
         task.fail("请恢复游戏窗口，不能最小化")
-    reference = None
     try:
         task.observe()
         if task.is_daily():
             result["resumed_from_daily"] = True
             save()
-            task.return_home(action=lambda x, y: nte_reference_click(current, x, y))
+            task.return_home()
         if not task.is_home():
             task.fail("兼容性对照需要从带手机菜单的主界面开始")
-        for name in ("nte_reference", "genshin_reference"):
+        for name in ("guarded",):
             task.observe()
             if not task.is_home():
                 task.fail("页面已变化，停止后续对照")
@@ -82,14 +57,7 @@ def compare_backends(task):
                     "image_before": task.save_evidence(name+"-before")}
             result["tests"].append(case)
             save()
-            if name == "nte_reference":
-                click = lambda px, py: nte_reference_click(current, px, py)
-            else:
-                # The same framework backend selected by ok-gf2 for UnityWndClass.
-                # Use its unmodified click() activation/input/restoration sequence.
-                reference = GenshinInteraction(current.capture, current.hwnd_window)
-                click = lambda px, py: reference.click(px, py, move_back=True)
-            click(x, y)
+            task.click(x, y)
             case["background_after_send"] = win32gui.GetForegroundWindow() != hwnd
             deadline = time.monotonic()+8
             while time.monotonic() < deadline:
@@ -110,7 +78,7 @@ def compare_backends(task):
                 result["chests"] = task.chests()
                 # Re-identify the home icon after stable page detection, then
                 # verify the destination; bounded retries only on the source.
-                task.return_home(action=click)
+                task.return_home()
                 result["return_home_verified"] = True
                 result["navigation_audit"] = task.navigation_audit
                 result["success"] = result["background_verified"]
@@ -120,8 +88,8 @@ def compare_backends(task):
                 return result
             if not case["still_home"]:
                 task.fail("参考输入后出现未知页面，停止对照")
-        result["status"] = "both_reference_backends_did_not_open_daily"
-        task.fail("两种参考后台输入均未打开检查清单；需要前台对照或其他输入途径")
+        result["status"] = "guarded_backend_did_not_open_daily"
+        task.fail("后台输入未打开检查清单；需要前台对照或其他输入途径")
     except Exception as error:
         result["error"] = str(error)
         result["navigation_audit"] = task.navigation_audit
@@ -129,9 +97,3 @@ def compare_backends(task):
             result["status"] = "failed"
         save()
         raise
-    finally:
-        if reference is not None:
-            # Upstream on_destroy() raises the game; do not call it in this probe.
-            if reference in current.hwnd_window.visible_monitors:
-                current.hwnd_window.visible_monitors.remove(reference)
-            ctypes.windll.user32.BlockInput(False)

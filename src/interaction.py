@@ -1,15 +1,27 @@
-"""Window messages with brief cursor positioning for background game input."""
+from contextlib import contextmanager
+from contextvars import ContextVar
 import time
 
 import win32api
 import win32con
 import win32gui
-from src.mouse_idle import busy
 from ok import PostMessageInteraction
+from src.mouse_idle import MouseIdle, busy
+
+_context = ContextVar("mouse_task", default=None)
+
+
+@contextmanager
+def input_scope(task):
+    token = _context.set((task, task.frame.shape[:2]))
+    try:
+        yield
+    finally:
+        _context.reset(token)
 
 
 class UndispatchedClick(RuntimeError):
-    """No button-down was sent; the caller may re-observe and revalidate."""
+    """No button-down was sent."""
 
 
 class HorizonInteraction(PostMessageInteraction):
@@ -17,96 +29,101 @@ class HorizonInteraction(PostMessageInteraction):
         super().__init__(*args, **kwargs)
         self.audit = []
 
-    def click(self, x=-1, y=-1, move_back=True, name=None, down_time=0.01,
-              move=True, key="left"):
-        if key != "left":
-            raise ValueError("This routine only uses left clicks")
-        hwnd = self.hwnd_window.hwnd
-        if not win32gui.IsWindow(hwnd) or win32gui.IsIconic(hwnd):
-            raise RuntimeError("游戏已关闭或最小化，请恢复游戏窗口")
-        if x < 0 or y < 0:
-            raise ValueError("Explicit click coordinates are required")
-        guard = getattr(self, "_idle_guard", None)
-        saved = win32api.GetCursorPos()
-        before = win32gui.GetForegroundWindow() != hwnd
-        sent = False
-        expected_cursor = None
-        cursor_at_down = None
-        cursor_at_up = None
-        displaced = False
-        try:
-            self.try_activate()  # WM_ACTIVATE; does not set foreground focus.
-            # Position the cursor before dispatching the window click.
-            pos = win32api.MAKELONG(int(x), int(y))
-            if move:
-                abs_x, abs_y = self.capture.get_abs_cords(x, y)
-                expected_cursor = (int(abs_x), int(abs_y))
-                if guard:
-                    window_rect = win32gui.GetWindowRect(hwnd)
-                    mouse, delay = guard
-                    position, quiet = mouse.sample()
-                    if position != saved or quiet < delay or busy():
-                        raise UndispatchedClick("鼠标正在使用，未发送点击")
-                    down_time = max(down_time, .06)
-                win32api.SetCursorPos(expected_cursor)
-                if guard:
-                    self.post(win32con.WM_MOUSEMOVE, 0, pos, hwnd=hwnd)
-                time.sleep(0.035)
-            cursor_at_down = win32api.GetCursorPos()
-            if guard and (busy() or cursor_at_down != expected_cursor or
-                          win32gui.GetWindowRect(hwnd) != window_rect):
-                displaced = True
-                raise UndispatchedClick(f"鼠标或窗口移动，目标 {expected_cursor}，实际 {cursor_at_down}，未发送点击")
-            if expected_cursor is not None and any(
-                    abs(actual-expected) > 2 for actual, expected in zip(cursor_at_down, expected_cursor)):
-                displaced = True
-                raise UndispatchedClick(f"鼠标位置校验未通过，目标 {expected_cursor}，实际 {cursor_at_down}，未发送点击")
-            self.post(win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, pos, hwnd=hwnd)
-            try:
-                time.sleep(down_time)
-            finally:
-                self.post(win32con.WM_LBUTTONUP, 0, pos, hwnd=hwnd)
-                cursor_at_up = win32api.GetCursorPos()
-                sent = True
-            time.sleep(0.035)
-        finally:
-            if move_back and not displaced and expected_cursor is not None and not busy() and \
-                    cursor_at_up == expected_cursor == win32api.GetCursorPos():
-                win32api.SetCursorPos(saved)
-            self.audit.append({"x": x, "y": y, "background_before": before,
-                               "background_after": win32gui.GetForegroundWindow() != hwnd,
-                               "messages_sent": sent, "expected_cursor": expected_cursor,
-                               "cursor_at_down": cursor_at_down, "cursor_at_up": cursor_at_up})
-
     def post(self, message, wParam=0, lParam=0, hwnd=None):
-        # The framework logs failures by default; this workflow must stop on them.
         win32gui.PostMessage(hwnd or self.hwnd, message, wParam, lParam)
 
+    def click(self, x=-1, y=-1, move_back=True, name=None, down_time=.01,
+              move=True, key="left"):
+        if key != "left" or min(x, y) < 0 or not move:
+            raise ValueError("需要指定左键点击位置")
+        self._gesture(x, y, move_back, max(.06, down_time))
+
     def swipe(self, x1, y1, x2, y2, duration=500, settle_time=0):
-        # BaseTask.swipe converts its seconds argument to milliseconds.
-        seconds = duration / 1000
-        hwnd = self.hwnd_window.hwnd
-        if not win32gui.IsWindow(hwnd) or win32gui.IsIconic(hwnd):
-            raise RuntimeError("请恢复游戏窗口")
-        saved = win32api.GetCursorPos()
-        self.try_activate()
-        pos = win32api.MAKELONG(int(x1), int(y1))
-        try:
-            abs_x, abs_y = self.capture.get_abs_cords(x1, y1)
-            win32api.SetCursorPos((int(abs_x), int(abs_y)))
-            time.sleep(0.035)
-            self.post(win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, pos, hwnd=hwnd)
-            steps = max(2, int(seconds * 60))
-            for index in range(1, steps+1):
-                part = index/steps
-                x, y = round(x1+(x2-x1)*part), round(y1+(y2-y1)*part)
-                abs_x, abs_y = self.capture.get_abs_cords(x, y)
-                win32api.SetCursorPos((int(abs_x), int(abs_y)))
-                pos = win32api.MAKELONG(x, y)
-                self.post(win32con.WM_MOUSEMOVE, win32con.MK_LBUTTON, pos, hwnd=hwnd)
-                time.sleep(seconds/steps)
-        finally:
-            self.post(win32con.WM_LBUTTONUP, 0, pos, hwnd=hwnd)
-            time.sleep(0.035)
-            win32api.SetCursorPos(saved)
+        self._gesture(x1, y1, True, duration/1000, (x2, y2))
         time.sleep(settle_time)
+
+    def _gesture(self, x, y, restore, seconds, end=None):
+        context = _context.get()
+        if context is None:
+            raise UndispatchedClick("缺少任务画面，已阻止鼠标操作")
+        task, shape = context
+        delay = int(task.option("鼠标空闲时间（毫秒）")) / 1000
+        if delay not in (.5, 1, 2):
+            delay = 1
+        hwnd = self.hwnd_window.hwnd
+        rect = win32gui.GetWindowRect(hwnd)
+        start = time.monotonic()
+        event = dict(x=x, y=y, messages_sent=False, min_idle_ms=int(delay*1000),
+                     background_before=win32gui.GetForegroundWindow() != hwnd,
+                     kind="swipe" if end else "click", interruptions=0)
+
+        def valid():
+            return (self.hwnd_window.hwnd == hwnd and win32gui.IsWindow(hwnd)
+                    and not win32gui.IsIconic(hwnd) and win32gui.GetWindowRect(hwnd) == rect)
+
+        def absolute(a, b):
+            return tuple(map(int, self.capture.get_abs_cords(a, b)))
+
+        def untouched():
+            return valid() and not busy() and win32api.GetCursorPos() == expected
+
+        task.info["鼠标状态"] = "正在等待鼠标空闲"
+        try:
+            with MouseIdle() as mouse:
+                while True:
+                    if not valid():
+                        raise UndispatchedClick("窗口已变化，取消本次操作")
+                    if time.monotonic()-start > 120:
+                        raise TimeoutError("等待鼠标空闲超过两分钟，已停止操作")
+                    saved, quiet = mouse.sample()
+                    if quiet < delay:
+                        task.sleep(.04)
+                        continue
+                    task.validate_target(x, y, shape, end)
+                    self.try_activate()
+                    pos = win32api.MAKELONG(int(x), int(y))
+                    expected = absolute(x, y)
+                    position, quiet = mouse.sample()
+                    if position != saved or quiet < delay or not valid() or busy():
+                        continue
+                    event["expected_cursor"] = expected
+                    win32api.SetCursorPos(expected)
+                    self.post(win32con.WM_MOUSEMOVE, 0, pos, hwnd=hwnd)
+                    time.sleep(.035)
+                    event["cursor_at_down"] = win32api.GetCursorPos()
+                    if not untouched():
+                        event["interruptions"] += 1
+                        mouse.sample()
+                        continue
+                    self.post(win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, pos, hwnd=hwnd)
+                    break
+                try:
+                    event["messages_sent"] = True
+                    event["wait_ms"] = round((time.monotonic()-start)*1000)
+                    if end is None:
+                        time.sleep(seconds)
+                    else:
+                        steps = max(2, int(seconds*60))
+                        for i in range(1, steps+1):
+                            time.sleep(seconds/steps)
+                            a = round(x+(end[0]-x)*i/steps)
+                            b = round(y+(end[1]-y)*i/steps)
+                            target = absolute(a, b)
+                            if not untouched():
+                                raise RuntimeError("用户接管鼠标或窗口变化，已中断拖动")
+                            expected = target
+                            win32api.SetCursorPos(expected)
+                            if not untouched():
+                                raise RuntimeError("拖动位置变化，已中断")
+                            pos = win32api.MAKELONG(a, b)
+                            self.post(win32con.WM_MOUSEMOVE, win32con.MK_LBUTTON, pos, hwnd=hwnd)
+                finally:
+                    self.post(win32con.WM_LBUTTONUP, 0, pos, hwnd=hwnd)
+                event["cursor_at_up"] = win32api.GetCursorPos()
+                time.sleep(.035)
+                if restore and event["cursor_at_up"] == expected and untouched():
+                    win32api.SetCursorPos(saved)
+        finally:
+            event["background_after"] = win32gui.GetForegroundWindow() != hwnd
+            self.audit.append(event)
+            task.info["鼠标状态"] = "已释放"

@@ -26,4 +26,10 @@ DOPAMINE_CHANNEL = {
     "signin_close": "event_dopamine_signin_close", "daily_close": "event_dopamine_daily_close",
 }
 
-EVENT_PROFILES = (DOPAMINE_CHANNEL, TRICK_OR_TWIN)
+REUNION = {
+    **TRICK_OR_TWIN,
+    "id": "reunion", "title": "再次重逢的世界", "entry": "event_reunion_phone",
+    "panel_links": (510, 950, 1020, 1040),
+}
+
+EVENT_PROFILES = (REUNION, DOPAMINE_CHANNEL, TRICK_OR_TWIN)

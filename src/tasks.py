@@ -11,7 +11,7 @@ from src.recovery import RecoveryMixin
 from src.event import EventMixin
 from src.event_profiles import EVENT_PROFILES
 from src.shop import NewShopMixin
-from src.mouse_idle import MouseIdle
+from src.interaction import input_scope
 from src.interaction import UndispatchedClick
 from src.settings import DEFAULTS, DESCRIPTIONS, RAID_TARGETS, TYPES, DailyConfig, task_option
 from src.runtime import record_run
@@ -171,37 +171,54 @@ class HorizonTask(BaseTask):
             self.fail("等待超时：" + description, recoverable=recoverable)
         return False
 
-    def idle_menu_action(self, action, source, destination, event):
-        delay = (.5, .8, 1.2)[event["attempt"]-1]
-        event["min_idle_ms"] = round(1000*delay)
-        interaction = self.executor.interaction
-        start = time.monotonic()
-        with MouseIdle() as mouse:
-            while time.monotonic()-start < 60:
-                if mouse.sample()[1] < .12:
-                    self.sleep(.03)
-                    continue
-                self.observe()
-                if destination():
-                    event["arrived_before_click"] = True
-                    return
-                if not source():
-                    self.fail("等待鼠标空闲时页面发生变化，停止点击", recoverable=True)
-                quiet = mouse.sample()[1]
-                if quiet < delay:
-                    self.sleep(.03)
-                    continue
-                event["idle_ms"] = round(quiet*1000)
-                event["wait_ms"] = round((time.monotonic()-start)*1000)
-                interaction._idle_guard = (mouse, delay)
-                try:
-                    action()
-                finally:
-                    interaction._idle_guard = None
-                return
-        self.fail("等待鼠标空闲超时，未发出点击", recoverable=True)
+    def click(self, *args, **kwargs):
+        with input_scope(self):
+            return super().click(*args, **kwargs)
 
-    def menu_transition(self, action, source, destination, description, *, idle=False):
+    def swipe(self, *args, **kwargs):
+        with input_scope(self):
+            return super().swipe(*args, **kwargs)
+
+    def validate_target(self, x, y, shape, end):
+        # A fresh capture without observe()'s inventory-dialog side effects.
+        raw = self.next_frame()
+        if raw.shape[:2] != shape or self.image is None:
+            raise UndispatchedClick("画面尺寸变化，取消操作")
+        fresh = normalize(raw)
+        checks = getattr(self, "_menu_checks", None)
+        if checks:
+            source, destination = checks
+            previous = self.image, self.words
+            self.image, self.words = fresh, None
+            try:
+                if destination() or not source():
+                    raise UndispatchedClick("菜单状态已变化，重新识别")
+            finally:
+                self.image, self.words = previous
+        h, w = shape
+        def changed(a, b):
+            diff = cv2.absdiff(a[:, :, :3], b[:, :, :3])
+            return (diff.max(axis=2) > 45).mean()
+        if changed(cv2.resize(self.image, (160, 90)), cv2.resize(fresh, (160, 90))) > .35:
+            raise UndispatchedClick("等待期间页面已变化，取消操作")
+        if end and getattr(self, "_checking_raid_scroll", False):
+            # Card artwork animates. Verify the difficulty and stable card labels.
+            previous = self.image, self._words
+            self.image, self.words = fresh, None
+            try:
+                if not self.is_raid_list() or changed(previous[0][725:800,250:1880],
+                                                     fresh[725:800,250:1880]) > .10:
+                    raise UndispatchedClick("讨伐列表或难度已变化，取消拖动")
+            finally:
+                self.image, self.words = previous
+            return
+        for px, py in [(x, y)] + ([end] if end else []):
+            a, b = round(px*1920/w), round(py*1080/h)
+            area = (slice(max(0,b-24),b+25), slice(max(0,a-48),a+49))
+            if not (0 <= px < w and 0 <= py < h) or changed(self.image[area], fresh[area]) > .22:
+                raise UndispatchedClick("等待期间目标已变化，取消操作")
+
+    def menu_transition(self, action, source, destination, description):
         """Only for reversible menus; never purchases, claims or combat."""
         limit = max(1, min(3, int(self.option("安全导航重试次数"))))
         stable = 1.0 if self.option("运行速度") == "保守" else 0.35
@@ -215,10 +232,12 @@ class HorizonTask(BaseTask):
                      "at": datetime.now().isoformat(), "confirmed": False}
             self.navigation_audit.append(event)
             try:
-                if idle:
-                    self.idle_menu_action(action, source, destination, event)
-                else:
+                previous = getattr(self, "_menu_checks", None)
+                self._menu_checks = source, destination
+                try:
                     action()
+                finally:
+                    self._menu_checks = previous
             except UndispatchedClick as error:
                 event["undispatched"] = True
                 event["reason"] = str(error)
@@ -328,7 +347,7 @@ class HorizonTask(BaseTask):
             and not self.is_home()
         self.menu_transition(click_home, source,
                              lambda: self.is_home() or self.popup_kind() is not None,
-                             "返回主界面", idle=action is None)
+                             "返回主界面")
         if self.popup_kind() is not None:
             self.home()
 
@@ -513,7 +532,7 @@ class HorizonTask(BaseTask):
                 if icon is None:
                     self.fail("未识别到检查清单图标")
                 self.tap(icon.x, icon.y)
-            self.menu_transition(click_checklist, self.is_home, self.is_checklist, "打开检查清单", idle=True)
+            self.menu_transition(click_checklist, self.is_home, self.is_checklist, "打开检查清单")
         if not self.is_daily():
             self.checklist_tab("日程表", self.is_daily)
 
@@ -566,8 +585,15 @@ class HorizonTask(BaseTask):
 
     def stages(self):
         self.home()
-        self.menu_transition(lambda: self.click_text("^关卡$", (1450, 400, 1760, 590)),
-                             self.is_home, lambda: self.has("剧情", "讨伐"), "打开关卡菜单")
+        def open_stages():
+            hit = self.templates.find(self.image, "phone_stage")
+            if hit and hit.score >= .92:
+                self.tap(hit.x, hit.y)
+            else:
+                self.click_text("^关卡$", (1450, 400, 1760, 590))
+
+        self.menu_transition(open_stages, self.is_home,
+                             lambda: self.has("剧情", "讨伐"), "打开关卡菜单")
 
     def wish_map(self):
         self.stages()
@@ -600,7 +626,7 @@ class CompatibilityTask(HorizonTask):
         super().__init__(*args, **kwargs)
         self.name = "后台输入兼容性对照（不消耗资源）"
         self.group_name = "诊断工具"
-        self.description = "仅对照框架参考输入，打开检查清单后返回"
+        self.description = "使用统一鼠标保护，打开检查清单后返回"
 
     def run(self):
         from src.compatibility import compare_backends
@@ -1092,7 +1118,14 @@ class DailyTask(EventMixin, NewShopMixin, RecoveryMixin, HorizonTask):
                     break
                 before = self.text((250, 730, 1880, 795))
                 height, width = self.frame.shape[:2]
-                self.swipe(int(width*start), int(height*.55), int(width*end), int(height*.55), duration=.5)
+                self._checking_raid_scroll = True
+                try:
+                    self.swipe(int(width*start), int(height*.55), int(width*end), int(height*.55), duration=.5)
+                except UndispatchedClick:
+                    self.wait(self.is_raid_list, "重新确认讨伐列表", stable_seconds=1.0, recoverable=True)
+                    continue
+                finally:
+                    self._checking_raid_scroll = False
                 self.wait(self.is_raid_list, "讨伐列表拖动后稳定", stable_seconds=1.0, recoverable=True)
                 if before and before == self.text((250, 730, 1880, 795)):
                     break

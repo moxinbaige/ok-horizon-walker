@@ -91,7 +91,7 @@ class EventMixin:
 
     def open_event_panel(self, label, title):
         self.menu_transition(lambda: self.click_text("^"+label+"$", self.event_profile["panel_links"]),
-                             self.is_event_home, lambda: self.event_panel(title), "打开活动"+label)
+                             self.is_event_home, lambda: self.event_panel(title), "打开"+title)
 
     def close_event_panel(self, title):
         def close():
@@ -100,7 +100,7 @@ class EventMixin:
             if hit is None:
                 self.fail("活动面板关闭图标未确认："+title, recoverable=True)
             self.tap(hit.x, hit.y)
-        self.menu_transition(close, lambda: self.event_panel(title), self.is_event_home, "关闭活动"+title)
+        self.menu_transition(close, lambda: self.event_panel(title), self.is_event_home, "关闭"+title)
 
     def event_sign_in(self):
         self.open_event_panel("活动签到", "活动签到")
@@ -152,12 +152,24 @@ class EventMixin:
                             if 300 < b.x < 1880 and 200 < b.y < 700))
 
     def find_event_node(self):
-        for chapter in self.event_profile["chapters"]:
+        profile = self.event_profile
+        heading_text = self.text((150, 0, 600, 150))
+        sidebar = self.text((0, 170, 280, 850))
+        chapters = [n for n in profile["chapters"]
+                    if f"活动第{n}部" in heading_text or f"第{n}部" in sidebar]
+        if not chapters or not self.is_event_map():
+            self.fail("活动章节未确认，未执行扫荡", recoverable=True)
+        for chapter in chapters:
             heading = "活动第"+str(chapter)+"部"
             self.menu_transition(lambda: self.click_text("^第"+str(chapter)+"部$", (0, 170, 300, 750)),
                                  self.is_event_map,
                                  lambda: self.is_event_map() and heading in self.text((150, 0, 600, 150)),
                                  "选择活动章节"+str(chapter))
+            # A chapter with zero earned stars cannot contain a sweepable battle.
+            progress = self.text((320, 80, 560, 128))
+            locked_intro = self.has("初雪与访客", "未开放") and profile["id"] == "reunion"
+            if not self.event_nodes() and (re.fullmatch(r"0/[1-9]\d*", progress) or locked_intro):
+                continue
             # Starting scroll position can persist. Scan to each end before claiming absence.
             for start, end in ((.35, .85), (.85, .35)):
                 for _ in range(6):
@@ -174,7 +186,7 @@ class EventMixin:
                         break
                 else:
                     self.fail("活动地图扫描达到上限，尚未确认末端；未执行扫荡", recoverable=True)
-        self.info["活动扫荡"] = "已检查本期两章可确认的列表范围，无红色三星关卡，跳过扫荡"
+        self.info["活动扫荡"] = "已检查可见章节，没有可扫荡的三星战斗关卡，已跳过"
         return None
 
     def open_visible_event_node(self):
@@ -272,6 +284,7 @@ class EventMixin:
         if node is None:
             if saved.get("pending"):
                 self.fail("存在未核对的扫荡记录，本轮未找到原关卡")
+            self.leave_event_scene()
             return
         if "扫荡" not in self.text((1400, 820, 1650, 940)):
             if saved.get("pending"):
@@ -330,13 +343,63 @@ class EventMixin:
                 states.append("unknown")
         return states
 
+    def mission_claim_state(self):
+        if not self.event_panel("活动任务"):
+            return "waiting"
+        rect = self.event_profile["reward_button"]
+        hit = self.templates.find(self.image, self.event_profile["missions_all"])
+        if hit is None and "全部领取" not in self.text(rect):
+            return "done"
+        # A dimmed button can still match the normalized template under a receipt.
+        crop = self.image[880:926, 1480:1660]
+        h, s, v = np.median(cv2.cvtColor(crop, cv2.COLOR_BGR2HSV), axis=(0, 1))
+        if 60 <= h <= 100 and s >= 80 and v >= 100:
+            return "ready"
+        if s < 55 and not self.has("点击屏幕继续"):
+            return "done"
+        return "waiting"
+
+    def claim_mission_batches(self):
+        rounds = 0
+        while True:
+            previous = None
+            def stable():
+                nonlocal previous
+                state = self.mission_claim_state()
+                same = state == previous
+                previous = state
+                return same and state != "waiting"
+
+            self.wait(stable, "活动任务列表刷新", seconds=10, stable_seconds=.8, recoverable=True)
+            if previous == "done":
+                return rounds
+            if rounds >= 10:
+                self.fail("活动任务已连续领取10轮，仍有奖励待核对", recoverable=True)
+            def claim():
+                if self.mission_claim_state() != "ready":
+                    raise UndispatchedClick("活动任务领取状态已变化")
+                hit = self.templates.find(self.image, self.event_profile["missions_all"])
+                if hit is not None:
+                    self.tap(hit.x, hit.y)
+                else:
+                    self.click_text("^全部领取$", self.event_profile["reward_button"])
+
+            self.verified_action(claim, lambda: self.mission_claim_state() == "ready",
+                                 lambda: self.has("GetItem") or self.has("点击屏幕继续"),
+                                 f"活动任务第{rounds+1}轮奖励回执")
+            self.dismiss_reward()
+            rounds += 1
+            self.info["活动任务领取轮数"] = rounds
+
     def claim_event_panel(self, label, title):
         self.open_event_panel(label, title)
         rect = self.event_profile["reward_button"]
         def all_button():
             name = self.event_profile["daily_all" if title == "每日任务" else "missions_all"]
             return "全部领取" in self.text(rect) or self.templates.find(self.image, name) is not None
-        if all_button():
+        if title == "活动任务":
+            self.claim_mission_batches()
+        elif all_button():
             self.verified_action(lambda: self.click_text("^全部领取$", rect),
                                  lambda: self.event_panel(title) and all_button(),
                                  lambda: self.has("GetItem") or self.has("点击屏幕继续"), "活动"+label+"奖励回执")
@@ -354,8 +417,8 @@ class EventMixin:
         else:
             if re.search(r"\d+/\d+", self.text((250, 180, 530, 270))) is None \
                     or not any(self.has(t) for t in ("前往", "完成")):
-                self.fail("活动累计任务的无可领取状态未确认")
-            self.info["活动累计任务"] = "已确认全部领取按钮消失，无当前可领取的累计奖励"
+                self.fail("活动累计任务列表状态未确认")
+            self.info["活动累计任务"] = "已确认当前没有可领取的累计奖励"
         self.save_evidence("event-"+("daily" if title == "每日任务" else "missions")+"-claimed")
         self.close_event_panel(title)
 
