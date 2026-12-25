@@ -15,7 +15,7 @@ def make_config():
     if SPONSOR_URL:
         links["sponsor"] = SPONSOR_URL
     return {
-        "version": "1.1.1",
+        "version": "1.1.2",
         "gui_title": "地平线行者每日助手",
         "gui_icon": "assets/app_icon.png",
         "locale": "zh_CN",

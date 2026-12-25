@@ -24,6 +24,10 @@ class UndispatchedClick(RuntimeError):
     """No button-down was sent."""
 
 
+class StalledDrag(RuntimeError):
+    """Cursor remained at the previous step after a second sample."""
+
+
 class HorizonInteraction(PostMessageInteraction):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -67,6 +71,30 @@ class HorizonInteraction(PostMessageInteraction):
         def untouched():
             return valid() and not busy() and win32api.GetCursorPos() == expected
 
+        def check_drag(step, previous=None):
+            for sample in range(2):
+                window_ok = valid()
+                pressed = busy()
+                actual = win32api.GetCursorPos()
+                if window_ok and not pressed and actual == expected:
+                    return
+                if not window_ok:
+                    reason = "窗口变化"
+                elif pressed:
+                    reason = "鼠标按键按下"
+                elif actual == previous:
+                    reason = "光标停在上一步"
+                else:
+                    reason = "光标偏离拖动路径"
+                event.setdefault("drag_checks", []).append(dict(
+                    step=step, sample=sample+1, expected=expected, actual=actual,
+                    window_ok=window_ok, button_down=pressed, reason=reason))
+                if not window_ok or pressed or actual != previous:
+                    raise RuntimeError(reason+"，已中断拖动")
+                if sample:
+                    raise StalledDrag("光标连续停在上一步，已中断拖动")
+                time.sleep(.02)
+
         task.info["鼠标状态"] = "正在等待鼠标空闲"
         try:
             with MouseIdle() as mouse:
@@ -109,12 +137,11 @@ class HorizonInteraction(PostMessageInteraction):
                             a = round(x+(end[0]-x)*i/steps)
                             b = round(y+(end[1]-y)*i/steps)
                             target = absolute(a, b)
-                            if not untouched():
-                                raise RuntimeError("用户接管鼠标或窗口变化，已中断拖动")
+                            check_drag(i)
+                            previous = expected
                             expected = target
                             win32api.SetCursorPos(expected)
-                            if not untouched():
-                                raise RuntimeError("拖动位置变化，已中断")
+                            check_drag(i, previous)
                             pos = win32api.MAKELONG(a, b)
                             self.post(win32con.WM_MOUSEMOVE, win32con.MK_LBUTTON, pos, hwnd=hwnd)
                 finally:
@@ -126,4 +153,6 @@ class HorizonInteraction(PostMessageInteraction):
         finally:
             event["background_after"] = win32gui.GetForegroundWindow() != hwnd
             self.audit.append(event)
+            if "drag_checks" in event and hasattr(task, "drag_diagnostics"):
+                task.drag_diagnostics.append(event["drag_checks"])
             task.info["鼠标状态"] = "已释放"

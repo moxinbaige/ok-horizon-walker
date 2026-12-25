@@ -17,6 +17,7 @@ def record_run(function):
         task.completed = False
         task.navigation_audit = []
         task.action_audit = []
+        task.drag_diagnostics = []
         task.timings = {}
         task.stage_timings = []
         task.stage_errors = []
@@ -58,6 +59,7 @@ def record_run(function):
                     "success": task.completed, "error": error,
                     "status": task.run_status, "daily_rewards_complete": task.daily_rewards_complete,
                     "stage_errors": task.stage_errors,
+                    "drag_diagnostics": task.drag_diagnostics,
                     "elapsed_seconds": elapsed,
                     "components": dict(task.timings, template_matching=task.templates.stats),
                     "stages": task.stage_timings,

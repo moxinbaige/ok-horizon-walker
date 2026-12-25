@@ -78,6 +78,7 @@ def export_bundle(report, selected, root, version, destination):
         return exported
 
     clean = {key: report[key] for key in fields if key in report}
+    clean["drag_diagnostics"] = report.get("drag_diagnostics", [])
     if "actions" in clean:
         clean["actions"] = export_actions(clean["actions"])
     if "stage_errors" in clean:

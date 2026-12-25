@@ -12,7 +12,7 @@ from src.event import EventMixin
 from src.event_profiles import EVENT_PROFILES
 from src.shop import NewShopMixin
 from src.interaction import input_scope
-from src.interaction import UndispatchedClick
+from src.interaction import StalledDrag, UndispatchedClick
 from src.settings import DEFAULTS, DESCRIPTIONS, RAID_TARGETS, TYPES, DailyConfig, task_option
 from src.runtime import record_run
 from src.stage_recovery import InventoryFullError, RoutineError, RecoverableStageError, recover_step, stage_label
@@ -1103,6 +1103,7 @@ class DailyTask(EventMixin, NewShopMixin, RecoveryMixin, HorizonTask):
                 self.fail(f"当前列表未确认{target}卡片", recoverable=True)
             self.tap(card.x+card.width/2, card.y+card.height/2)
 
+        stalled_retries = 0
         # A previous run can leave the list scrolled. Scan in both directions.
         for start, end in ((.85, .35), (.35, .85)):
             for step in range(9):
@@ -1121,6 +1122,12 @@ class DailyTask(EventMixin, NewShopMixin, RecoveryMixin, HorizonTask):
                 self._checking_raid_scroll = True
                 try:
                     self.swipe(int(width*start), int(height*.55), int(width*end), int(height*.55), duration=.5)
+                except StalledDrag:
+                    if stalled_retries >= 2:
+                        raise
+                    stalled_retries += 1
+                    self.wait(self.is_raid_list, "拖动中断后重新确认讨伐列表", stable_seconds=1.0)
+                    continue
                 except UndispatchedClick:
                     self.wait(self.is_raid_list, "重新确认讨伐列表", stable_seconds=1.0, recoverable=True)
                     continue
