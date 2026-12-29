@@ -151,25 +151,92 @@ class EventMixin:
         return tuple(sorted((compact(b.name), round(b.x/15), round(b.y/15)) for b in self.words
                             if 300 < b.x < 1880 and 200 < b.y < 700))
 
+    def selected_event_chapter(self):
+        # The Reunion heading can lag behind the highlighted sidebar row.
+        if self.event_profile["id"] == "reunion":
+            for word in self.words:
+                label = compact(word.name)
+                if word.x < 220 and 170 < word.y < 750 and label in ("第1部", "第2部"):
+                    y = int(word.y + word.height/2)
+                    stripe = self.image[y-20:y+20, 212:224]
+                    white = np.all(stripe > 190, axis=2)
+                    red = (stripe[:,:,2] > 150) & (stripe[:,:,1] < 110) & (stripe[:,:,0] < 110)
+                    if (white | red).sum(axis=0).max() >= 35:
+                        return int(label[1])
+        match = re.search(r"活动第([12])部", self.text((150, 0, 600, 150)))
+        return int(match.group(1)) if match else None
+
+    def event_difficulty(self):
+        # The selected Normal label is white, the selected Hard label is red.
+        normal = self.image[70:105, 920:1000]
+        hard = self.image[70:105, 1100:1180]
+        if ((hard[:,:,2] > 150) & (hard[:,:,1] < 110) & (hard[:,:,0] < 110)).sum() > 40:
+            return "困难"
+        if np.all(normal > 190, axis=2).sum() > 40:
+            return "普通"
+        return None
+
     def find_event_node(self):
+        for difficulty in ("普通", "困难"):
+            self.menu_transition(lambda: self.click_text("^"+difficulty+"$", (870, 35, 1230, 115)),
+                                 self.is_event_map,
+                                 lambda: self.is_event_map() and self.event_difficulty() == difficulty,
+                                 "选择活动难度"+difficulty)
+            node = self.scan_event_chapters()
+            if node:
+                return node
+        self.info["活动扫荡"] = "已检查普通和困难，没有可扫荡的三星战斗关卡，已跳过"
+        return None
+
+    def drag_event_map(self, start, end):
+        h, w = self.frame.shape[:2]
+        self.swipe(int(w*start), int(h*.55), int(w*end), int(h*.55), duration=.5)
+        self.wait(self.is_event_map, "活动地图拖动后稳定", stable_seconds=1.2)
+
+    def recover_event_map(self):
+        for start, end in ((.35, .85), (.85, .35), (.85, .35)):
+            self.drag_event_map(start, end)
+            if self.event_map_signature() or self.event_nodes():
+                return
+        self.fail("拖动后仍无法识别活动地图，未执行扫荡", recoverable=True)
+
+    def scan_event_chapters(self):
         profile = self.event_profile
+        node = self.open_visible_event_node()
+        if node:
+            return node
         heading_text = self.text((150, 0, 600, 150))
         sidebar = self.text((0, 170, 280, 850))
         chapters = [n for n in profile["chapters"]
                     if f"活动第{n}部" in heading_text or f"第{n}部" in sidebar]
         if not chapters or not self.is_event_map():
             self.fail("活动章节未确认，未执行扫荡", recoverable=True)
-        for chapter in chapters:
-            heading = "活动第"+str(chapter)+"部"
+        current = self.selected_event_chapter()
+        for chapter in sorted(chapters, key=lambda n: n != current):
+            switching = self.selected_event_chapter() != chapter
             self.menu_transition(lambda: self.click_text("^第"+str(chapter)+"部$", (0, 170, 300, 750)),
                                  self.is_event_map,
-                                 lambda: self.is_event_map() and heading in self.text((150, 0, 600, 150)),
+                                 lambda: self.is_event_map() and self.selected_event_chapter() == chapter,
                                  "选择活动章节"+str(chapter))
+            if switching:
+                signature = self.event_map_signature()
+
+                def stable_map():
+                    nonlocal signature
+                    previous, signature = signature, self.event_map_signature()
+                    return (self.is_event_map() and self.selected_event_chapter() == chapter
+                            and signature == previous)
+
+                self.wait(stable_map, "活动章节切换后地图稳定", stable_seconds=1.2, recoverable=True)
             # A chapter with zero earned stars cannot contain a sweepable battle.
             progress = self.text((320, 80, 560, 128))
             locked_intro = self.has("初雪与访客", "未开放") and profile["id"] == "reunion"
-            if not self.event_nodes() and (re.fullmatch(r"0/[1-9]\d*", progress) or locked_intro):
+            empty = (f"活动第{chapter}部" in self.text((150, 0, 600, 150))
+                     and re.fullmatch(r"0/[1-9]\d*", progress))
+            if not self.event_nodes() and (empty or locked_intro):
                 continue
+            if not self.event_map_signature() and not self.event_nodes():
+                self.recover_event_map()
             # Starting scroll position can persist. Scan to each end before claiming absence.
             for start, end in ((.35, .85), (.85, .35)):
                 for _ in range(6):
@@ -177,36 +244,43 @@ class EventMixin:
                     if node:
                         return node
                     before = self.event_map_signature()
-                    if not before:
-                        self.fail("活动地图标识不足，不能确认不存在三星关卡", recoverable=True)
-                    h, w = self.frame.shape[:2]
-                    self.swipe(int(w*start), int(h*.55), int(w*end), int(h*.55), duration=.5)
-                    self.wait(self.is_event_map, "活动地图拖动后稳定", stable_seconds=1.2)
-                    if before == self.event_map_signature():
+                    self.drag_event_map(start, end)
+                    after = self.event_map_signature()
+                    if after and before == after:
                         break
                 else:
                     self.fail("活动地图扫描达到上限，尚未确认末端；未执行扫荡", recoverable=True)
-        self.info["活动扫荡"] = "已检查可见章节，没有可扫荡的三星战斗关卡，已跳过"
         return None
 
     def open_visible_event_node(self):
-        if not self.event_nodes():
-            return None
+        checked = []
+        for _ in range(len(self.event_nodes())):
+            def next_node():
+                return next((hit for hit in self.event_nodes()
+                             if not any(abs(hit.x-x) < 30 and abs(hit.y-y) < 30
+                                        for x, y in checked)), None)
 
-        def open_node():
-            choices = self.event_nodes()
-            if not choices:
-                self.fail("当前画面未确认红色三星图标", recoverable=True)
-            hit = choices[0]
-            self.tap(hit.x+100, hit.y+25)
+            if next_node() is None:
+                break
 
-        self.menu_transition(open_node, lambda: bool(self.event_nodes()),
-                             self.is_event_detail, "打开活动红色三星关卡")
-        # The title is needed for the sweep journal, after the icon-led navigation.
-        title = self.text((1000, 20, 1670, 100))
-        if not title:
-            self.fail("活动关卡详情标题无法核对扫荡记录，已跳过扫荡", recoverable=True)
-        return title
+            def open_node():
+                hit = next_node()
+                if hit is None:
+                    self.fail("当前画面未确认红色三星图标", recoverable=True)
+                self.tap(hit.x+100 if hit.x+100 < 1920 else hit.x, hit.y+25)
+                opened[:] = [(hit.x, hit.y)]
+
+            opened = []
+            self.menu_transition(open_node, lambda: next_node() is not None,
+                                 self.is_event_detail, "打开活动红色三星关卡")
+            if "扫荡" in self.text((1400, 820, 1650, 940)):
+                title = self.text((1000, 20, 1670, 100))
+                if not title:
+                    self.fail("活动关卡详情标题无法核对扫荡记录，已跳过扫荡", recoverable=True)
+                return title
+            checked.extend(opened)
+            self.leave_event_scene()
+        return None
 
     def leave_event_scene(self):
         if self.is_event_identity() and self.event_overlay() is not None:
@@ -280,7 +354,8 @@ class EventMixin:
             return
         self.menu_transition(lambda: self.click_text("^进入剧情$", (1400, 850, 1800, 990)),
                              self.is_event_home, self.is_event_map, "进入活动关卡")
-        node = self.find_event_node()
+        # A pending spend must be checked in the difficulty already open.
+        node = self.scan_event_chapters() if saved.get("pending") else self.find_event_node()
         if node is None:
             if saved.get("pending"):
                 self.fail("存在未核对的扫荡记录，本轮未找到原关卡")

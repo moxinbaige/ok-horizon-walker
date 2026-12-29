@@ -5,7 +5,7 @@
   <p>
     <img src="https://img.shields.io/badge/平台-Windows-blue" alt="Windows">
     <img src="https://img.shields.io/badge/客户端-Steam-171A21" alt="Steam">
-    <img src="https://img.shields.io/badge/当前版本-v1.1.2-2EA44F" alt="v1.1.2">
+    <img src="https://img.shields.io/badge/当前版本-v1.1.3-2EA44F" alt="v1.1.3">
   </p>
   <p>
     <a href="https://github.com/moxinbaige/ok-horizon-walker/releases/latest">📥 GitHub 下载</a> ·
